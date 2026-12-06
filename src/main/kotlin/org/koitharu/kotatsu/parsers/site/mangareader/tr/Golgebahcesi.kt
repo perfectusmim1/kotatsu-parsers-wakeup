@@ -1,9 +1,14 @@
 package org.koitharu.kotatsu.parsers.site.mangareader.tr
 
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaParserAuthProvider
@@ -23,6 +28,8 @@ import org.koitharu.kotatsu.parsers.model.community.SourceMangaCommunityInfo
 import org.koitharu.kotatsu.parsers.site.community.parseIsoTimestamp
 import org.koitharu.kotatsu.parsers.util.*
 import org.koitharu.kotatsu.parsers.util.json.*
+import java.io.IOException
+import java.security.interfaces.ECPublicKey
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -30,7 +37,8 @@ import java.util.*
 internal class Golgebahcesi(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.GOLGEBAHCESI, pageSize = 20),
 	MangaParserAuthProvider,
-	MangaSourceCommunityProvider {
+	MangaSourceCommunityProvider,
+	Interceptor {
 
 	override val configKeyDomain = ConfigKey.Domain("golgebahcesi.com")
 
@@ -97,6 +105,12 @@ internal class Golgebahcesi(context: MangaLoaderContext) :
 
 	@Volatile
 	private var cachedTags: Set<MangaTag>? = null
+
+	@Volatile
+	private var cachedDevidToken: String? = null
+
+	@Volatile
+	private var cachedKalinkaKey: ByteArray? = null
 
 	override suspend fun getFilterOptions(): MangaListFilterOptions {
 		return MangaListFilterOptions(
@@ -280,13 +294,340 @@ internal class Golgebahcesi(context: MangaLoaderContext) :
 			)
 		} ?: emptyList()
 
-		if (pages.isEmpty()) {
-			if (json.getBooleanOrDefault("isLocked", false)) {
+		if (pages.isNotEmpty()) {
+			return pages
+		}
+		if (json.getBooleanOrDefault("isLocked", false)) {
+			throw AuthRequiredException(source)
+		}
+		return fetchSecurePages(seriesSlug, chapterSlug)
+	}
+
+	override fun intercept(chain: Interceptor.Chain): Response {
+		val request = chain.request()
+		val fragment = request.url.fragment
+		if (fragment == null || !fragment.startsWith(ENC_FRAGMENT)) {
+			return chain.proceed(request)
+		}
+		val response = chain.proceed(request)
+		if (!response.isSuccessful) {
+			return response
+		}
+		val payload = fragment.removePrefix(ENC_FRAGMENT)
+		val dotIndex = payload.lastIndexOf('.')
+		if (dotIndex <= 0) {
+			return response
+		}
+		val ckB64u = payload.substring(0, dotIndex)
+		val coupled = payload.substring(dotIndex + 1) == "1"
+		return response.use { res ->
+			val origContentType = res.body.contentType()
+			val encryptedBytes = res.body.bytes()
+			val ckBytes = try {
+				GolgebahcesiSecureCrypto.base64UrlDecode(ckB64u)
+			} catch (e: IllegalArgumentException) {
+				throw IOException("Invalid content key parameter", e)
+			}
+			val plainBytes = GolgebahcesiSecureCrypto.decryptIdecImage(encryptedBytes, ckBytes, coupled)
+			val mediaType = (GolgebahcesiSecureCrypto.sniffImageMediaType(plainBytes)
+				?: origContentType?.toString()
+				?: "image/jpeg").toMediaTypeOrNull()
+			res.newBuilder()
+				.body(plainBytes.toResponseBody(mediaType))
+				.removeHeader("Content-Length")
+				.removeHeader("Content-Encoding")
+				.build()
+		}
+	}
+
+	private suspend fun fetchSecurePages(seriesSlug: String, chapterSlug: String): List<MangaPage> {
+		val chapterPageUrl = "https://$domain/manga/$seriesSlug/bolum/$chapterSlug"
+		var devidToken = resolveDevidToken(chapterPageUrl)
+		val ecKeyPair = GolgebahcesiSecureCrypto.generateEcdhP256KeyPair()
+		val readerPubB64u = GolgebahcesiSecureCrypto.encodeUncompressedP256PublicKey(ecKeyPair.public as ECPublicKey)
+		val clientCheck = context.encodeBase64("""{"botd":false,"evt":true,"v":1}""".toByteArray(Charsets.UTF_8))
+
+		var (statusCode, rawManifest) = fetchManifestResponse(
+			seriesSlug = seriesSlug,
+			chapterSlug = chapterSlug,
+			refererUrl = chapterPageUrl,
+			clientCheck = clientCheck,
+			readerPub = readerPubB64u,
+			devidToken = devidToken,
+		)
+		if (statusCode == 400 && rawManifest?.getStringOrNull("code") == "READER_ID_REQUIRED") {
+			devidToken = refreshDevidToken(chapterPageUrl)
+			val retry = fetchManifestResponse(
+				seriesSlug = seriesSlug,
+				chapterSlug = chapterSlug,
+				refererUrl = chapterPageUrl,
+				clientCheck = clientCheck,
+				readerPub = readerPubB64u,
+				devidToken = devidToken,
+			)
+			statusCode = retry.first
+			rawManifest = retry.second
+		}
+
+		if (statusCode == 403) {
+			if (rawManifest?.getBooleanOrDefault("challenge", false) == true) {
+				cachedDevidToken = null
+				context.requestBrowserAction(this, chapterPageUrl)
+			}
+			if (rawManifest?.getStringOrNull("code") == "CHAPTER_LOCKED") {
 				throw AuthRequiredException(source)
 			}
-			throw ParseException("Encrypted chapter delivery is not supported", chapter.url)
+		}
+		if (statusCode !in 200..299 || rawManifest == null) {
+			throw ParseException("Failed to load chapter manifest (HTTP $statusCode)", chapterPageUrl)
+		}
+
+		val manifest = decodeManifestPayload(rawManifest, chapterPageUrl)
+		if (manifest.getBooleanOrDefault("challenge", false)) {
+			cachedDevidToken = null
+			context.requestBrowserAction(this, chapterPageUrl)
+		}
+		val lock = manifest.optJSONObject("lock")
+		if (manifest.getStringOrNull("code") == "CHAPTER_LOCKED" ||
+			(lock != null && lock.getStringOrNull("type")?.equals("none", ignoreCase = true) == false)
+		) {
+			throw AuthRequiredException(source)
+		}
+
+		val rawPages = manifest.optJSONArray("pages")
+			?: throw ParseException("Chapter manifest contained no pages", chapterPageUrl)
+		val isEncrypted = manifest.getBooleanOrDefault("enc", false)
+		val isCoupled = manifest.getBooleanOrDefault("ic", false)
+		val ckBytes = if (isEncrypted) {
+			val directCk = manifest.getStringOrNull("ck")?.trim()?.nullIfEmpty()
+			if (directCk != null) {
+				GolgebahcesiSecureCrypto.base64UrlDecode(directCk)
+			} else {
+				val wk = manifest.getStringOrNull("wk")?.trim()?.nullIfEmpty()
+				val ek = manifest.getStringOrNull("ek")?.trim()?.nullIfEmpty()
+				val iv = manifest.getStringOrNull("iv")?.trim()?.nullIfEmpty()
+				if (wk == null || ek == null || iv == null) {
+					throw ParseException("Missing manifest decryption key", chapterPageUrl)
+				}
+				GolgebahcesiSecureCrypto.unwrapCk(
+					privateKey = ecKeyPair.private,
+					wkB64u = wk,
+					ekB64u = ek,
+					ivB64u = iv,
+					clientPubForParams = ecKeyPair.public as ECPublicKey,
+				)
+			}
+		} else {
+			null
+		}
+
+		val fragmentSuffix = if (isEncrypted && ckBytes != null) {
+			"#${ENC_FRAGMENT}${GolgebahcesiSecureCrypto.base64UrlEncode(ckBytes)}.${if (isCoupled) "1" else "0"}"
+		} else {
+			""
+		}
+
+		val pages = rawPages.mapJSONNotNull { page ->
+			val imgUrl = page.getStringOrNull("url")?.trim()?.nullIfEmpty() ?: return@mapJSONNotNull null
+			MangaPage(
+				id = generateUid(imgUrl),
+				url = if (fragmentSuffix.isNotEmpty()) "$imgUrl$fragmentSuffix" else imgUrl,
+				preview = null,
+				source = source,
+			)
+		}
+		if (pages.isEmpty()) {
+			throw ParseException("No readable pages found in chapter manifest", chapterPageUrl)
 		}
 		return pages
+	}
+
+	private suspend fun decodeManifestPayload(raw: JSONObject, chapterPageUrl: String): JSONObject {
+		val encData = raw.getStringOrNull("e")?.trim()?.nullIfEmpty() ?: return raw
+		val nonce = raw.getStringOrNull("n")?.trim()?.nullIfEmpty() ?: return raw
+		val firstTry = GolgebahcesiSecureCrypto.decryptKalinka(nonce, encData, cachedKalinkaKey)
+		firstTry.toJSONObjectOrNull()?.let { return it }
+
+		// Refresh key table from live /_kalinka WASM if server rotated key material
+		val refreshedKey = fetchFreshKalinkaKey()
+		if (refreshedKey != null) {
+			cachedKalinkaKey = refreshedKey
+			val secondTry = GolgebahcesiSecureCrypto.decryptKalinka(nonce, encData, refreshedKey)
+			secondTry.toJSONObjectOrNull()?.let { return it }
+		}
+		throw ParseException("Failed to decrypt chapter manifest", chapterPageUrl)
+	}
+
+	private suspend fun fetchFreshKalinkaKey(): ByteArray? {
+		val url = HttpUrl.Builder()
+			.scheme("https")
+			.host(domain)
+			.addPathSegment("_kalinka")
+			.build()
+		val req = Request.Builder()
+			.get()
+			.url(url)
+			.headers(getRequestHeaders())
+			.header("Origin", "https://$domain")
+			.header("Referer", "https://$domain/")
+			.tag(MangaSource::class.java, source)
+			.build()
+		return runCatchingCancellable {
+			context.httpClient.newCall(req).await().use { res ->
+				if (!res.isSuccessful) return@use null
+				GolgebahcesiSecureCrypto.extractKalinkaSlot2KeyFromWasm(res.body.bytes())
+			}
+		}.getOrNull()
+	}
+
+	private suspend fun fetchManifestResponse(
+		seriesSlug: String,
+		chapterSlug: String,
+		refererUrl: String,
+		clientCheck: String,
+		readerPub: String,
+		devidToken: String?,
+	): Pair<Int, JSONObject?> {
+		val url = apiUrlBuilder()
+			.addPathSegment("chapters")
+			.addPathSegment(seriesSlug)
+			.addPathSegment(chapterSlug)
+			.addPathSegment("manifest")
+			.build()
+		val req = Request.Builder()
+			.get()
+			.url(url)
+			.headers(getRequestHeaders())
+			.header("Accept", "application/json")
+			.header("Origin", "https://$domain")
+			.header("Referer", refererUrl)
+			.header("X-Client-Check", clientCheck)
+			.header("X-Reader-Pub", readerPub)
+			.apply {
+				if (!devidToken.isNullOrBlank()) {
+					header("X-Devid-Mirror", devidToken)
+				}
+			}
+			.tag(MangaSource::class.java, source)
+			.build()
+		return context.httpClient.newCall(req).await().use { res ->
+			res.code to res.body.string().toJSONObjectOrNull()
+		}
+	}
+
+	private suspend fun resolveDevidToken(refererUrl: String): String? {
+		cachedDevidToken?.takeIf { it.isNotBlank() }?.let { return it }
+
+		val hasSessionCookies = runCatchingCancellable {
+			val apiCookies = context.cookieJar.loadForRequest("https://api.$domain/".toHttpUrl())
+			val siteCookies = context.cookieJar.loadForRequest("https://$domain/".toHttpUrl())
+			apiCookies.isNotEmpty() || siteCookies.isNotEmpty()
+		}.getOrDefault(false)
+
+		if (hasSessionCookies) {
+			val webViewToken = runCatchingCancellable {
+				context.evaluateJs(
+					"https://$domain/robots.txt",
+					"(function(){try{return typeof localStorage!=='undefined'?(localStorage.getItem('gb.ctx')||''):''}catch(e){return ''}})()",
+					3000L,
+				)?.let(::unquoteJsString)?.takeIf { it.isNotBlank() && it != "null" }
+			}.getOrNull()
+			if (webViewToken != null) {
+				cachedDevidToken = webViewToken
+				return webViewToken
+			}
+		}
+
+		return refreshDevidToken(refererUrl)
+	}
+
+	private suspend fun refreshDevidToken(refererUrl: String): String? {
+		val nonceUrl = apiUrlBuilder()
+			.addPathSegment("devid")
+			.addPathSegment("nonce")
+			.build()
+		val nonceReq = Request.Builder()
+			.get()
+			.url(nonceUrl)
+			.headers(getRequestHeaders())
+			.header("Accept", "application/json")
+			.header("Origin", "https://$domain")
+			.header("Referer", refererUrl)
+			.tag(MangaSource::class.java, source)
+			.build()
+		val nonceJson = context.httpClient.newCall(nonceReq).await().use { res ->
+			if (!res.isSuccessful) return null
+			res.body.string().toJSONObjectOrNull()
+		} ?: return null
+		if (nonceJson.getBooleanOrDefault("off", false)) return null
+		val nonce = nonceJson.getStringOrNull("n")?.nullIfEmpty() ?: return null
+		val bits = nonceJson.getIntOrDefault("b", 0)
+		val counter = GolgebahcesiSecureCrypto.solvePow(nonce, bits)
+
+		val userAgent = getRequestHeaders()["User-Agent"] ?: context.getDefaultUserAgent()
+		val signals = JSONObject().apply {
+			put("v", 1)
+			put(
+				"s",
+				JSONObject().apply {
+					put("sw", 412)
+					put("sh", 915)
+					put("dpr", 2.625)
+					put("lg", org.json.JSONArray(listOf("tr-TR", "tr")))
+					put("tz", "Europe/Istanbul")
+					put("lc", "tr-TR")
+					put("pf", "Linux armv8l")
+				},
+			)
+			put("b", JSONObject().apply { put("ua", userAgent) })
+			put(
+				"i",
+				JSONObject().apply {
+					put("wd", false)
+					put("h", org.json.JSONArray())
+				},
+			)
+			put("t", 100)
+		}.toString()
+
+		val encryptedSignals = GolgebahcesiSecureCrypto.encryptDevidSignals(nonce, signals)
+		val identifyBody = JSONObject().apply {
+			put("n", nonce)
+			put("c", counter)
+			put("p", encryptedSignals)
+			put("m", cachedDevidToken.orEmpty())
+		}.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+
+		val identifyUrl = apiUrlBuilder()
+			.addPathSegment("devid")
+			.addPathSegment("identify")
+			.build()
+		val identifyReq = Request.Builder()
+			.post(identifyBody)
+			.url(identifyUrl)
+			.headers(getRequestHeaders())
+			.header("Accept", "application/json")
+			.header("Origin", "https://$domain")
+			.header("Referer", refererUrl)
+			.tag(MangaSource::class.java, source)
+			.build()
+		val identifyJson = context.httpClient.newCall(identifyReq).await().use { res ->
+			if (!res.isSuccessful) return null
+			res.body.string().toJSONObjectOrNull()
+		} ?: return null
+		if (identifyJson.getBooleanOrDefault("off", false)) return null
+		val token = identifyJson.getStringOrNull("t")?.nullIfEmpty() ?: return null
+		cachedDevidToken = token
+		return token
+	}
+
+	private fun unquoteJsString(raw: String): String {
+		val trimmed = raw.trim()
+		if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+			return runCatching { JSONObject("{\"v\":$trimmed}").getString("v") }
+				.getOrElse { trimmed.substring(1, trimmed.length - 1) }
+		}
+		return trimmed
 	}
 
 	override suspend fun getRelatedManga(seed: Manga): List<Manga> = emptyList()
@@ -823,5 +1164,10 @@ internal class Golgebahcesi(context: MangaLoaderContext) :
 			.replace('ü', 'u')
 			.replace(Regex("""[^a-z0-9]+"""), "-")
 			.trim('-')
+	}
+
+	private companion object {
+
+		private const val ENC_FRAGMENT = "gb_enc="
 	}
 }
