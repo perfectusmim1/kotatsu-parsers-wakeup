@@ -25,6 +25,7 @@ import org.koitharu.kotatsu.parsers.model.community.SourceCommentPage
 import org.koitharu.kotatsu.parsers.model.community.SourceCommentSort
 import org.koitharu.kotatsu.parsers.model.community.SourceCommunityCapabilities
 import org.koitharu.kotatsu.parsers.model.community.SourceMangaCommunityInfo
+import org.koitharu.kotatsu.parsers.site.community.nestCommentsByParentId
 import org.koitharu.kotatsu.parsers.site.community.parseIsoTimestamp
 import org.koitharu.kotatsu.parsers.util.*
 import org.koitharu.kotatsu.parsers.util.json.*
@@ -771,6 +772,7 @@ internal class Golgebahcesi(context: MangaLoaderContext) :
 			}
 		}
 
+		val nestedComments = nestCommentsByParentId(comments)
 		val meta = json.optJSONObject("meta")
 		val pagination = json.optJSONObject("pagination")
 		val currentPage = meta?.opt("page")?.toString()?.toIntOrNull()
@@ -784,7 +786,7 @@ internal class Golgebahcesi(context: MangaLoaderContext) :
 			?: false
 
 		return SourceCommentPage(
-			comments = comments,
+			comments = nestedComments,
 			page = currentPage,
 			hasNextPage = hasMore,
 			totalCount = total,
@@ -835,7 +837,7 @@ internal class Golgebahcesi(context: MangaLoaderContext) :
 			?: totalPages?.let { page < it }
 			?: false
 		return SourceCommentPage(
-			comments = parsed,
+			comments = nestCommentsByParentId(parsed),
 			page = page,
 			hasNextPage = hasMore,
 			totalCount = meta?.opt("total")?.toString()?.toIntOrNull(),

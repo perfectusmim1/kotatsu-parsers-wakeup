@@ -27,6 +27,7 @@ import org.koitharu.kotatsu.parsers.exception.AuthRequiredException
 import org.koitharu.kotatsu.parsers.exception.ParseException
 import org.koitharu.kotatsu.parsers.model.ContentRating
 import org.koitharu.kotatsu.parsers.model.Manga
+import org.koitharu.kotatsu.parsers.model.MangaChapter
 import org.koitharu.kotatsu.parsers.model.MangaParserSource
 import org.koitharu.kotatsu.parsers.model.MangaSource
 import org.koitharu.kotatsu.parsers.model.RATING_UNKNOWN
@@ -38,8 +39,10 @@ import org.koitharu.kotatsu.parsers.network.UserAgents
 import org.koitharu.kotatsu.parsers.site.all.MangaBallParser
 import org.koitharu.kotatsu.parsers.site.all.MangaDexParser
 import org.koitharu.kotatsu.parsers.site.en.MangaHere
+import org.koitharu.kotatsu.parsers.site.heancms.en.OmegaScans
 import org.koitharu.kotatsu.parsers.site.iken.en.QiScans
 import org.koitharu.kotatsu.parsers.site.mangareader.tr.Golgebahcesi
+import org.koitharu.kotatsu.parsers.site.mangareader.tr.MerlinScans
 import org.koitharu.kotatsu.parsers.site.ru.MangaBuff
 import org.koitharu.kotatsu.parsers.site.tr.TrWebtoon
 import java.util.Base64
@@ -1199,5 +1202,84 @@ internal class CommunityContractAndHelpersTest {
 		loggedIn = true
 		assertTrue(helper.isAuthorized())
 		assertEquals("perfectus", helper.getUsername())
+	}
+
+	@Test
+	fun testGolgebahcesiFlatRepliesOmegaImageAndMerlinPages() = runTest {
+		val harness = MockHttpHarness { req, _ ->
+			when {
+				req.url.host == "api.golgebahcesi.com" && req.url.encodedPath == "/api/auth/me" ->
+					MockHttpHarness.ResponseSpec(401, "{}")
+				req.url.host == "api.golgebahcesi.com" && req.url.encodedPath == "/api/series/demo-slug" ->
+					MockHttpHarness.ResponseSpec(200, """{"id":"s1"}""")
+				req.url.host == "api.golgebahcesi.com" && req.url.encodedPath == "/api/comments" ->
+					MockHttpHarness.ResponseSpec(
+						200,
+						"""{"data":[{"id":"r2","parentId":"p1","content":"second reply","userSnapshot":{"username":"U3"},"replyCount":0},{"id":"r1_1","parentId":"r1","content":"nested reply","userSnapshot":{"username":"U4"},"replyCount":0},{"id":"r1","parentId":"p1","content":"first reply","userSnapshot":{"username":"U2"},"replyCount":1},{"id":"p1","parentId":null,"content":"root","userSnapshot":{"username":"U1"},"replyCount":2}],"meta":{"hasMore":false}}""",
+					)
+				req.url.host == "api.omegascans.org" && req.url.encodedPath == "/series/105/comments" ->
+					MockHttpHarness.ResponseSpec(
+						200,
+						"""{"data":[{"id":4837,"content":"&lt;p&gt;Wait for chapter&lt;/p&gt;","image_url":"https://static.klipy.com/demo.gif","like_count":1,"dislike_count":0,"reply_count":0,"user":{"username":"omegaUser"}}],"meta":{"has_more":false}}""",
+					)
+				req.url.host == "merlintoon.net" && req.url.encodedPath == "/seri/demo/bolum-1/" ->
+					MockHttpHarness.ResponseSpec(
+						200,
+						"""<html><body><div id="chapter-content"><img src="https://merlintoon.net/wp-content/uploads/init-manga/1/01.webp" fetchpriority="high"><img data-original-src="https://merlintoon.net/wp-content/uploads/init-manga/1/02.webp" src="data:image/svg+xml,%3Csvg%3E%3C/svg%3E"></div></body></html>""",
+						"text/html",
+					)
+				else -> MockHttpHarness.ResponseSpec(404, "{}")
+			}
+		}
+
+		val gb = Golgebahcesi(harness.context)
+		val gbPage = gb.getComments(dummyManga("/manga/demo-slug", MangaParserSource.GOLGEBAHCESI))
+		assertEquals(1, gbPage.comments.size)
+		assertEquals("p1", gbPage.comments[0].id)
+		assertEquals(2, gbPage.comments[0].replies.size)
+		assertEquals(setOf("r2", "r1"), gbPage.comments[0].replies.map { it.id }.toSet())
+		val r1 = gbPage.comments[0].replies.first { it.id == "r1" }
+		assertEquals(1, r1.replies.size)
+		assertEquals("r1_1", r1.replies[0].id)
+
+		assertFalse(MangaParserSource.OMEGASCANS.isBroken)
+		val omega = OmegaScans(harness.context)
+		val omegaPage = omega.getComments(
+			Manga(
+				id = 105L,
+				title = "Demo",
+				altTitles = emptySet(),
+				url = "105",
+				publicUrl = "https://omegascans.org/series/demo",
+				rating = RATING_UNKNOWN,
+				contentRating = ContentRating.ADULT,
+				coverUrl = null,
+				tags = emptySet(),
+				state = null,
+				authors = emptySet(),
+				source = MangaParserSource.OMEGASCANS,
+			),
+		)
+		assertEquals(1, omegaPage.comments.size)
+		assertTrue(omegaPage.comments[0].bodyHtml?.contains("https://static.klipy.com/demo.gif") == true)
+
+		assertFalse(MangaParserSource.MERLINSCANS.isBroken)
+		val merlin = MerlinScans(harness.context)
+		assertEquals("merlintoon.net", merlin.domain)
+		val pages = merlin.getPages(
+			MangaChapter(
+				id = 1L,
+				title = "Bölüm 1",
+				number = 1f,
+				volume = 0,
+				url = "/seri/demo/bolum-1/",
+				scanlator = null,
+				uploadDate = 0L,
+				branch = null,
+				source = MangaParserSource.MERLINSCANS,
+			),
+		)
+		assertEquals(2, pages.size)
+		assertEquals("https://merlintoon.net/wp-content/uploads/init-manga/1/02.webp", pages[1].url)
 	}
 }

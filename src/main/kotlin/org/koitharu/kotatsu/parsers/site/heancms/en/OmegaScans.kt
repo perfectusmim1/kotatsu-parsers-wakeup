@@ -3,7 +3,6 @@ package org.koitharu.kotatsu.parsers.site.heancms.en
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
-import org.koitharu.kotatsu.parsers.Broken
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceCommunityProvider
 import org.koitharu.kotatsu.parsers.MangaSourceParser
@@ -25,7 +24,6 @@ import org.koitharu.kotatsu.parsers.util.toAbsoluteUrl
 import org.koitharu.kotatsu.parsers.util.urlEncoded
 import java.util.Locale
 
-@Broken
 @MangaSourceParser("OMEGASCANS", "OmegaScans", "en", ContentType.HENTAI)
 internal class OmegaScans(context: MangaLoaderContext) :
 	HeanCms(context, MangaParserSource.OMEGASCANS, "omegascans.org"),
@@ -243,6 +241,14 @@ internal class OmegaScans(context: MangaLoaderContext) :
 		val rawContent = jo.getStringOrNull("content").orEmpty()
 		val decodedHtml = Parser.unescapeEntities(rawContent, false)
 		val plainText = Jsoup.parseBodyFragment(decodedHtml).text().trim().ifEmpty { rawContent }
+		val imageUrl = jo.getStringOrNull("image_url")?.toAbsoluteUrl(domain)
+		val bodyHtml = buildString {
+			if (decodedHtml.isNotBlank()) append(decodedHtml)
+			if (imageUrl != null) {
+				if (isNotEmpty()) append("<br/>")
+				append("<img src=\"").append(imageUrl.replace("\"", "&quot;")).append("\"/>")
+			}
+		}.nullIfEmpty()
 		val createdAt = jo.getStringOrNull("created_at")
 		val userVote = when {
 			jo.getBooleanOrDefault("viewer_has_liked", false) -> 1
@@ -255,7 +261,7 @@ internal class OmegaScans(context: MangaLoaderContext) :
 			authorAvatarUrl = avatarUrl,
 			authorRole = role,
 			body = plainText,
-			bodyHtml = decodedHtml.nullIfEmpty(),
+			bodyHtml = bodyHtml,
 			createdAtEpochMs = parseIsoTimestamp(createdAt),
 			createdAtText = createdAt,
 			isEdited = jo.getStringOrNull("edited_at") != null,

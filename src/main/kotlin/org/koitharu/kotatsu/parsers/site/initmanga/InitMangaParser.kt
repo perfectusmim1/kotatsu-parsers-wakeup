@@ -134,7 +134,7 @@ internal abstract class InitMangaParser(
 
 		val directPages = doc.getElementById("chapter-content")
 			?.select("img")
-			?.mapNotNull { it.src() }
+			?.mapNotNull { it.src(PAGE_IMG_ATTRS) }
 			?.distinct()
 			.orEmpty()
 		if (directPages.isNotEmpty()) {
@@ -299,7 +299,8 @@ internal abstract class InitMangaParser(
 		)
 	}
 
-	protected open val selectChapterItems = "div.chapter-item, div#chapters-list > a[href], #chapters-list > li > a[href]"
+	protected open val selectChapterItems =
+		"div.chapter-item, div#chapters-list > a[href], #chapters-list > li > a[href], div.chapter-list a[href]"
 
 	private fun Document.selectChapterItems(mangaUrl: String): List<Element> {
 		val items = select(selectChapterItems)
@@ -335,7 +336,7 @@ internal abstract class InitMangaParser(
 			?: return null
 		val chapterUrl = a.attrAsRelativeUrlOrNull("href") ?: return null
 		val rawTitle = element.selectFirst("h3, h4")?.textOrNull()
-			?: a.selectFirst("div.gap-2, #item-title, .chapter-title, h3, h4")?.textOrNull()
+			?: a.selectFirst("div.gap-2, #item-title, .chapter-title, div.uk-flex-none, h3, h4")?.textOrNull()
 			?: a.attr("title").trim().nullIfEmpty()
 			?: element.selectFirst("img[alt]")?.attr("alt")?.trim()?.nullIfEmpty()
 			?: a.text().trim().nullIfEmpty()
@@ -355,11 +356,11 @@ internal abstract class InitMangaParser(
 
 	private fun parseChapterDate(element: Element): Long {
 		val dateTime = element.selectFirst("time")?.attr("datetime")
-		val tooltip = element.selectFirst("span[uk-tooltip]")?.attr("uk-tooltip")
+		val tooltip = element.selectFirst("[uk-tooltip]")?.attr("uk-tooltip")
 			?.substringAfter("title:")
 			?.substringBefore(';')
 			?.trim()
-		val textDate = element.selectFirst("div.gap-3 span, div:has( #item-title) span.mt-1, .chapter-date")
+		val textDate = element.selectFirst("div.gap-3 span, div:has( #item-title) span.mt-1, .chapter-date, .uk-text-meta")
 			?.textOrNull()
 
 		return chapterIsoDateFormat.parseSafe(dateTime)
@@ -518,7 +519,8 @@ internal abstract class InitMangaParser(
 			return Jsoup.parseBodyFragment(trimmed, "https://$domain/")
 				.select("img")
 				.mapNotNull { img ->
-					img.attrAsAbsoluteUrlOrNull("data-src")
+					img.attrAsAbsoluteUrlOrNull("data-original-src")
+						?: img.attrAsAbsoluteUrlOrNull("data-src")
 						?: img.attrAsAbsoluteUrlOrNull("src")
 						?: img.attrAsAbsoluteUrlOrNull("data-lazy-src")
 				}
@@ -635,5 +637,18 @@ internal abstract class InitMangaParser(
 		private val CHAPTER_NUMBER_REGEX =
 			Regex("""(?:bolum|bölüm|chapter|ch)[^0-9]*([0-9]+(?:[.,][0-9]+)?)""", RegexOption.IGNORE_CASE)
 		private const val MAX_PROBED_INIT_MANGA_PAGES = 500
+		private val PAGE_IMG_ATTRS = arrayOf(
+			"data-original-src",
+			"data-src",
+			"data-cfsrc",
+			"data-original",
+			"data-cdn",
+			"data-sizes",
+			"data-lazy-src",
+			"data-srcset",
+			"original-src",
+			"data-wpfc-original-src",
+			"src",
+		)
 	}
 }
